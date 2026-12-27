@@ -234,7 +234,8 @@ export function AdminDashboardShell({ children, storeInfo, currentUser, onLogout
           </div>
         </header>
 
-        <main className="flex-1 min-w-0 p-6 md:p-8 overflow-y-auto overflow-x-hidden print:p-4 print:overflow-visible print:h-auto print:max-h-none">
+        {/* key: a fresh scroll area per page, so each menu opens at the top */}
+        <main key={location.pathname} className="flex-1 min-w-0 p-6 md:p-8 overflow-y-auto overflow-x-hidden print:p-4 print:overflow-visible print:h-auto print:max-h-none">
           {children}
         </main>
       </div>
