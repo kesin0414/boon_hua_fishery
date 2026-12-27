@@ -1791,7 +1791,6 @@ const UserManagementPage = () => {
                 <th className="p-4">Email</th>
                 <th className="p-4">Phone</th>
                 <th className="p-4">Join Date</th>
-                <th className="p-4 text-center">Orders</th>
                 <th className="p-4 text-center">Status</th>
                 <th className="p-4 text-center rounded-tr-lg">Action</th>
               </tr>
@@ -1803,7 +1802,6 @@ const UserManagementPage = () => {
                   <td className="p-4 text-blue-600">{user.email}</td>
                   <td className="p-4 text-slate-600">{user.phone || user.phoneNum || '-'}</td>
                   <td className="p-4 text-slate-600">{user.createdAt?.toDate ? user.createdAt.toDate().toLocaleDateString() : '-'}</td>
-                  <td className="p-4 text-center text-slate-600">{user.totalOrders || 0}</td>
                   <td className="p-4 text-center">
                     <span className={`py-1 px-3 rounded-full text-xs font-bold ${user.status === 'Active' ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>
                       {user.status}
