@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { Fragment, useState, useEffect, useMemo, useRef } from 'react';
 import { BrowserRouter, Routes, Route, Link, useSearchParams } from 'react-router-dom';
 import {
   AdminDashboardShell,
@@ -60,7 +60,6 @@ import {
 import {
   normalizeSpeciesName,
   formatSpeciesLabel,
-  findInventoryMatches,
   consolidateInventoryBySpecies,
   stockStatusForWeight,
   LOW_STOCK_THRESHOLD_KG,
@@ -84,14 +83,21 @@ import {
 } from './domain/SeafoodCategory';
 import {
   inventoryService,
-  deductInventoryStock,
   deductInventoryStockFromBatch,
-  restoreInventoryStock,
+  restoreSaleStock,
   recordInventoryHistory,
   recordInventoryEditHistory,
+  recordBatchEditHistory,
   patchSaleInventoryHistory,
   adjustStockForSaleCorrection,
 } from './services/InventoryService';
+import {
+  batchName,
+  batchOptionsForSpecies,
+  inStockBatchesOf,
+  inventoryWithSaleReturned,
+} from './domain/StockBatch';
+import BatchPicker from './components/BatchPicker';
 import {
   normalizeWhatsAppDigits,
   openBuyerWhatsApp,
@@ -499,47 +505,22 @@ function formatInventoryDate(value) {
   });
 }
 
-function inventoryDateIso(value) {
-  const ms = inventoryTimestamp(value);
-  if (!ms) return formatLocalDate(new Date());
-  return formatLocalDate(new Date(ms));
-}
+const emptyCatch = () => ({
+  species: '',
+  weight: '',
+  landingPrice: '',
+  price: '',
+  category: 'Fish',
+  receivedDate: formatLocalDate(new Date()),
+});
 
-/**
- * Spoilage/loss batches: only inventory rows that still have stock.
- * Loss value uses landing/farm-gate cost (not daily market selling price).
- */
-function buildSpoilagePriceBatches(inventory, species) {
-  if (!species) return [];
-  const key = normalizeSpeciesName(species);
-
-  return inventory
-    .filter(
-      (item) =>
-        normalizeSpeciesName(item.species) === key &&
-        (parseFloat(item.weight) || 0) > 0,
-    )
-    .map((item) => {
-      const landing = landingPriceOf(item);
-      const availableKg = parseFloat(item.weight) || 0;
-      const batchDate = inventoryDateIso(item.createdAt || item.updatedAt);
-      const pricePerKg = landing != null ? landing : 0;
-      const priceLabel = landing != null
-        ? `landing RM ${landing.toFixed(2)}/kg`
-        : 'landing price not set';
-      return {
-        id: `inv:${item.id}`,
-        inventoryId: item.id,
-        batchDate,
-        pricePerKg,
-        landingPrice: landing,
-        dailyPrice: parseFloat(item.price) || 0,
-        availableKg,
-        label: `${batchDate} · ${priceLabel} · ${availableKg.toFixed(1)} kg left`,
-      };
-    })
-    .sort((a, b) => String(b.batchDate).localeCompare(String(a.batchDate)));
-}
+const EMPTY_REMOVAL_FORM = {
+  species: '',
+  batchKey: '',
+  quantityKg: '',
+  reason: 'spoiled',
+  note: '',
+};
 
 function inventoryItemStockStatus(item) {
   return stockStatusForWeight(parseFloat(item.weight) || 0);
@@ -559,27 +540,13 @@ const InventoryPage = () => {
   const [isLoading, setIsLoading] = useState(true); // FIX: loading state added
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editItem, setEditItem] = useState(null);
-  const [newCatch, setNewCatch] = useState({
-    species: '',
-    weight: '',
-    landingPrice: '',
-    price: '',
-    category: 'Fish',
-  });
+  const [newCatch, setNewCatch] = useState(emptyCatch);
   // FIX: track local price edits per item to avoid defaultValue/uncontrolled anti-pattern
   const [localPrices, setLocalPrices] = useState({});
   const [activeTab, setActiveTab] = useState(() => (ledgerTabFromUrl() ? 'history' : 'stock'));
   const [history, setHistory] = useState([]);
   const [isRemovalOpen, setIsRemovalOpen] = useState(false);
-  const [removalForm, setRemovalForm] = useState({
-    species: '',
-    batchId: '',
-    batchDate: '',
-    pricePerKg: '',
-    quantityKg: '',
-    reason: 'spoiled',
-    note: '',
-  });
+  const [removalForm, setRemovalForm] = useState(EMPTY_REMOVAL_FORM);
   const [isRemoving, setIsRemoving] = useState(false);
   const [inventorySort, setInventorySort] = useState({ field: 'updatedAt', direction: 'desc' });
   const [inventoryCategoryFilter, setInventoryCategoryFilter] = useState('All');
@@ -588,7 +555,13 @@ const InventoryPage = () => {
   ));
 
   const missingLandingCount = useMemo(
-    () => inventory.filter((item) => landingPriceOf(item) == null).length,
+    () => inventory.filter((item) => (
+      inStockBatchesOf(item).some((batch) => batch.landingPrice == null)
+    )).length,
+    [inventory],
+  );
+  const inStockBatchCount = useMemo(
+    () => inventory.reduce((count, item) => count + inStockBatchesOf(item).length, 0),
     [inventory],
   );
 
@@ -645,63 +618,34 @@ const InventoryPage = () => {
       return;
     }
 
-    const existingMatches = findInventoryMatches(inventory, species);
-    const existing = existingMatches[0];
-
-    const category = resolveSeafoodCategory(species, newCatch.category);
+    if (!newCatch.receivedDate) {
+      alert('Please enter the date this batch was received.');
+      return;
+    }
 
     try {
-      if (existing) {
-        const combinedWeight = parseFloat(existing.weight || 0) + addedWeight;
-        await updateDoc(doc(db, 'inventory', existing.id), {
-          species,
-          category,
-          weight: Number(combinedWeight.toFixed(1)),
-          landingPrice: newLanding,
-          price: newPrice,
-          status: stockStatusForWeight(combinedWeight),
-          updatedAt: serverTimestamp(),
-        });
-        await recordInventoryHistory({
-          type: 'restock',
-          direction: 'in',
-          species,
-          quantityKg: addedWeight,
-          pricePerKg: newLanding,
-          totalAmountRm: Number((addedWeight * newLanding).toFixed(2)),
-          note: `Added ${addedWeight.toFixed(1)} kg · landing RM ${newLanding.toFixed(2)}/kg · daily market RM ${newPrice.toFixed(2)}/kg`,
-        });
-        if (existingMatches.length > 1) {
-          alert(
-            `Combined ${addedWeight.toFixed(1)} kg with existing "${species}" (${combinedWeight.toFixed(1)} kg total).\nLanding/farm-gate: RM ${newLanding.toFixed(2)}/kg\nDaily market: RM ${newPrice.toFixed(2)}/kg\n\nNote: ${existingMatches.length - 1} older duplicate record(s) still exist — edit or delete them in the table if needed.`
-          );
-        } else {
-          alert(
-            `Combined with existing "${species}": ${combinedWeight.toFixed(1)} kg in stock.\nLanding/farm-gate: RM ${newLanding.toFixed(2)}/kg\nDaily market: RM ${newPrice.toFixed(2)}/kg`
-          );
-        }
-      } else {
-        await addDoc(collection(db, 'inventory'), {
-          species,
-          category,
-          weight: Number(addedWeight.toFixed(1)),
-          landingPrice: newLanding,
-          price: newPrice,
-          status: stockStatusForWeight(addedWeight),
-          createdAt: serverTimestamp(),
-        });
-        await recordInventoryHistory({
-          type: 'restock',
-          direction: 'in',
-          species,
-          quantityKg: addedWeight,
-          pricePerKg: newLanding,
-          totalAmountRm: Number((addedWeight * newLanding).toFixed(2)),
-          note: `New catch · landing RM ${newLanding.toFixed(2)}/kg · daily market RM ${newPrice.toFixed(2)}/kg`,
-        });
-      }
+      const { inventoryId, batch } = await inventoryService.addCatch(inventory, {
+        species,
+        category: resolveSeafoodCategory(species, newCatch.category),
+        weightKg: addedWeight,
+        landingPrice: newLanding,
+        price: newPrice,
+        receivedDate: newCatch.receivedDate,
+      });
+      await recordInventoryHistory({
+        type: 'restock',
+        direction: 'in',
+        species,
+        quantityKg: addedWeight,
+        pricePerKg: newLanding,
+        totalAmountRm: Number((addedWeight * newLanding).toFixed(2)),
+        inventoryId,
+        batchId: batch.id,
+        batchNo: batch.no,
+        note: `${batchName(batch)} received ${batch.receivedDate} · landing RM ${newLanding.toFixed(2)}/kg · daily market RM ${newPrice.toFixed(2)}/kg`,
+      });
       setIsModalOpen(false);
-      setNewCatch({ species: '', weight: '', landingPrice: '', price: '', category: 'Fish' });
+      setNewCatch(emptyCatch());
     } catch (error) {
       alert('Database Error: ' + error.message);
     }
@@ -730,62 +674,95 @@ const InventoryPage = () => {
   };
 
   const openEditItem = (item) => {
-    const weight = parseFloat(item.weight) || 0;
-    const landing = landingPriceOf(item);
+    const batches = inStockBatchesOf(item);
+    const category = resolveSeafoodCategory(item.species, item.category);
     setEditItem({
       ...item,
-      weight: item.weight ?? '',
-      landingPrice: landing != null ? String(landing) : (item.landingPrice ?? ''),
       price: item.price ?? '',
-      category: resolveSeafoodCategory(item.species, item.category),
+      category,
+      batches: batches.map((batch) => ({
+        ...batch,
+        weightKg: String(batch.weightKg),
+        landingPrice: batch.landingPrice ?? '',
+      })),
       _snapshot: {
         species: item.species || '',
-        weight,
-        landingPrice: landing,
         price: parseFloat(item.price) || 0,
         status: inventoryItemStockStatus(item),
-        category: resolveSeafoodCategory(item.species, item.category),
+        batches,
       },
     });
   };
 
+  const updateEditBatch = (batchId, patch) => {
+    setEditItem((prev) => ({
+      ...prev,
+      batches: prev.batches.map((batch) => (batch.id === batchId ? { ...batch, ...patch } : batch)),
+    }));
+  };
+
+  const editTotalKg = (editItem?.batches ?? []).reduce(
+    (sum, batch) => sum + (parseFloat(batch.weightKg) || 0),
+    0,
+  );
+
   const handleUpdateItem = async (e) => {
     e.preventDefault();
-    const newWeight = parseFloat(editItem.weight);
-    const newLanding = parseFloat(editItem.landingPrice);
     const newPrice = parseFloat(editItem.price);
-    if (Number.isNaN(newWeight) || newWeight < 0) {
-      alert('Stock (kg) must be zero or greater.');
+    const editedBatches = editItem.batches.map((batch) => ({
+      ...batch,
+      weightKg: Number(parseFloat(batch.weightKg).toFixed(1)),
+      landingPrice: parseFloat(batch.landingPrice),
+    }));
+    if (editedBatches.some((batch) => Number.isNaN(batch.weightKg) || batch.weightKg < 0)) {
+      alert('Stock (kg) must be zero or greater for every batch.');
       return;
     }
-    if (Number.isNaN(newLanding) || newLanding < 0) {
-      alert('Please enter a valid landing / farm-gate price (RM/kg).');
+    if (editedBatches.some((batch) => Number.isNaN(batch.landingPrice) || batch.landingPrice < 0)) {
+      alert('Please enter a valid landing / farm-gate price (RM/kg) for every batch.');
+      return;
+    }
+    if (editedBatches.some((batch) => !batch.receivedDate)) {
+      alert('Please enter the received date for every batch.');
       return;
     }
     if (Number.isNaN(newPrice) || newPrice < 0) {
       alert('Please enter a valid daily market price (RM/kg).');
       return;
     }
-    const after = {
-      species: editItem.species,
-      weight: newWeight,
-      landingPrice: newLanding,
-      price: newPrice,
-      status: stockStatusForWeight(newWeight),
-      category: resolveSeafoodCategory(editItem.species, editItem.category),
-    };
-    const before = editItem._snapshot || after;
+    const before = editItem._snapshot;
+    const species = formatSpeciesLabel(editItem.species);
+    const beforeById = new Map(before.batches.map((batch) => [batch.id, batch]));
+    const editedById = new Map(editedBatches.map((batch) => [batch.id, batch]));
     try {
-      await updateDoc(doc(db, "inventory", editItem.id), {
-        species: formatSpeciesLabel(after.species),
-        category: after.category,
-        weight: Number(newWeight.toFixed(1)),
-        landingPrice: newLanding,
+      await inventoryService.changeBatches([{
+        inventoryId: editItem.id,
+        fields: {
+          species,
+          category: resolveSeafoodCategory(species, editItem.category),
+          price: newPrice,
+        },
+        // Apply the kg difference, so a sale saved while this form was open still counts.
+        apply: (batches) => batches.map((batch) => {
+          const edited = editedById.get(batch.id);
+          if (!edited) return batch;
+          const difference = edited.weightKg - beforeById.get(batch.id).weightKg;
+          return {
+            ...batch,
+            weightKg: Math.max(0, Number((batch.weightKg + difference).toFixed(1))),
+            landingPrice: edited.landingPrice,
+            receivedDate: edited.receivedDate,
+          };
+        }),
+      }]);
+      await recordInventoryEditHistory(editItem.id, before, {
+        species,
         price: newPrice,
-        status: after.status,
-        updatedAt: serverTimestamp(),
+        status: stockStatusForWeight(editTotalKg),
       });
-      await recordInventoryEditHistory(editItem.id, before, after);
+      for (const batch of editedBatches) {
+        await recordBatchEditHistory(editItem.id, species, beforeById.get(batch.id), batch);
+      }
       setEditItem(null);
     } catch (error) {
       alert("Database Error: " + error.message);
@@ -795,25 +772,29 @@ const InventoryPage = () => {
   const handleDeleteItem = async (item) => {
     const weight = parseFloat(item.weight || 0);
     const confirmed = window.confirm(
-      `Delete ${item.species} from inventory?${weight > 0 ? ` This removes ${weight.toFixed(1)} kg from stock and is logged in history at landing/farm-gate cost.` : ''}`,
+      `Delete ${item.species} and all its batches from inventory?${weight > 0 ? ` This removes ${weight.toFixed(1)} kg from stock and is logged in history at landing/farm-gate cost.` : ''}`,
     );
     if (!confirmed) return;
     try {
       if (weight > 0) {
-        const landing = landingPriceOf(item);
-        const lossPrice = landing != null ? landing : (parseFloat(item.price) || 0);
-        await recordInventoryHistory({
-          type: 'inventory_delete',
-          direction: 'out',
-          species: item.species,
-          quantityKg: weight,
-          pricePerKg: lossPrice,
-          totalAmountRm: weight * lossPrice,
-          inventoryId: item.id,
-          note: landing != null
-            ? `Admin deleted inventory batch — ${weight.toFixed(1)} kg at landing RM ${landing.toFixed(2)}/kg`
-            : `Admin deleted inventory batch — ${weight.toFixed(1)} kg (no landing price; used daily price)`,
-        });
+        for (const batch of inStockBatchesOf(item)) {
+          const landing = batch.landingPrice;
+          const lossPrice = landing != null ? landing : (parseFloat(item.price) || 0);
+          await recordInventoryHistory({
+            type: 'inventory_delete',
+            direction: 'out',
+            species: item.species,
+            quantityKg: batch.weightKg,
+            pricePerKg: lossPrice,
+            totalAmountRm: Number((batch.weightKg * lossPrice).toFixed(2)),
+            inventoryId: item.id,
+            batchId: batch.id,
+            batchNo: batch.no,
+            note: landing != null
+              ? `Admin deleted ${batchName(batch)} — ${batch.weightKg.toFixed(1)} kg at landing RM ${landing.toFixed(2)}/kg`
+              : `Admin deleted ${batchName(batch)} — ${batch.weightKg.toFixed(1)} kg (no landing price; used daily price)`,
+          });
+        }
       } else {
         await recordInventoryHistory({
           type: 'inventory_delete',
@@ -906,121 +887,71 @@ const InventoryPage = () => {
     return inventorySort.direction === 'asc' ? '↑' : '↓';
   };
 
-  const removalPriceBatches = useMemo(
-    () => buildSpoilagePriceBatches(inventory, removalForm.species),
+  const removalBatches = useMemo(
+    () => batchOptionsForSpecies(inventory, removalForm.species),
     [inventory, removalForm.species],
   );
+  const removalBatch = removalBatches.find((batch) => batch.key === removalForm.batchKey) || null;
+  const removalMaxKg = removalBatch?.weightKg ?? 0;
+  const removalQuantityKg = parseFloat(removalForm.quantityKg) || 0;
 
-  const selectedRemovalBatch = useMemo(
-    () => removalPriceBatches.find((batch) => batch.id === removalForm.batchId) || null,
-    [removalPriceBatches, removalForm.batchId],
-  );
-
-  const removalMaxKg = useMemo(() => {
-    if (selectedRemovalBatch?.availableKg != null) {
-      return selectedRemovalBatch.availableKg;
-    }
-    const item = inStockItems.find(
-      (inv) => normalizeSpeciesName(inv.species) === normalizeSpeciesName(removalForm.species),
-    );
-    return item ? parseFloat(item.weight || 0) : 0;
-  }, [inStockItems, removalForm.species, selectedRemovalBatch]);
-
-  const removalLedgerValue = useMemo(() => {
-    const qty = parseFloat(removalForm.quantityKg) || 0;
-    const price = parseFloat(removalForm.pricePerKg) || 0;
-    return Number((qty * price).toFixed(2));
-  }, [removalForm.quantityKg, removalForm.pricePerKg]);
-
-  const applyRemovalBatch = (batchId) => {
-    const batch = removalPriceBatches.find((row) => row.id === batchId);
-    if (!batch) {
-      setRemovalForm((prev) => ({
-        ...prev,
-        batchId: '',
-        batchDate: '',
-        pricePerKg: '',
-        quantityKg: '',
-      }));
-      return;
-    }
+  const handleRemovalSpeciesChange = (species) => {
+    const batches = batchOptionsForSpecies(inventory, species);
     setRemovalForm((prev) => ({
       ...prev,
-      batchId: batch.id,
-      batchDate: batch.batchDate,
-      pricePerKg: String(batch.pricePerKg),
+      species,
+      batchKey: batches.length === 1 ? batches[0].key : '',
       quantityKg: '',
     }));
   };
 
+  const closeRemoval = () => {
+    setIsRemovalOpen(false);
+    setRemovalForm(EMPTY_REMOVAL_FORM);
+  };
+
   const handleStockRemoval = async (e) => {
     e.preventDefault();
-    const quantity = parseFloat(removalForm.quantityKg) || 0;
-    const price = parseFloat(removalForm.pricePerKg);
     if (!removalForm.species) {
       alert('Select a species.');
       return;
     }
-    if (!removalForm.batchId) {
+    if (!removalBatch) {
       alert('Select the in-stock batch this loss belongs to.');
       return;
     }
-    if (selectedRemovalBatch?.landingPrice == null) {
+    const price = removalBatch.landingPrice;
+    if (price == null) {
       alert(
         'This batch has no landing / farm-gate price. Open Edit on that inventory row, set landing price, then record the loss.',
       );
       return;
     }
-    if (Number.isNaN(price) || price < 0) {
-      alert('Landing / farm-gate price is missing for this batch.');
-      return;
-    }
-    if (Math.abs(price - selectedRemovalBatch.landingPrice) > 0.0001) {
-      alert('Loss value must use the batch landing / farm-gate price. Re-select the batch.');
-      return;
-    }
-    if (quantity <= 0) {
+    if (removalQuantityKg <= 0) {
       alert('Enter weight removed (kg).');
       return;
     }
-    if (quantity > removalMaxKg) {
-      alert(`Cannot remove more than available (${removalMaxKg.toFixed(1)} kg).`);
+    if (removalQuantityKg > removalMaxKg) {
+      alert(`Cannot remove more than this batch holds (${removalMaxKg.toFixed(1)} kg).`);
       return;
     }
     setIsRemoving(true);
     try {
-      const inventoryId = selectedRemovalBatch?.inventoryId || null;
-      if (inventoryId) {
-        await deductInventoryStockFromBatch(inventoryId, quantity);
-      } else {
-        await deductInventoryStock(inventory, removalForm.species, quantity);
-      }
-      const batchDate = removalForm.batchDate || selectedRemovalBatch?.batchDate || '';
-      const reasonLabel = movementTypeLabel(removalForm.reason);
-      const batchNote = batchDate
-        ? `Landing/farm-gate ${batchDate} · RM ${price.toFixed(2)}/kg`
-        : `Landing/farm-gate RM ${price.toFixed(2)}/kg`;
-      const note = [removalForm.note.trim(), batchNote].filter(Boolean).join(' — ') || reasonLabel;
+      await deductInventoryStockFromBatch(removalBatch.inventoryId, removalBatch.id, removalQuantityKg);
+      const batchNote = `${batchName(removalBatch)} received ${removalBatch.receivedDate} · landing RM ${price.toFixed(2)}/kg`;
       await recordInventoryHistory({
         type: removalForm.reason,
         direction: 'out',
         species: removalForm.species,
-        quantityKg: quantity,
+        quantityKg: removalQuantityKg,
         pricePerKg: price,
-        totalAmountRm: Number((quantity * price).toFixed(2)),
-        inventoryId: inventoryId || null,
-        note,
+        totalAmountRm: Number((removalQuantityKg * price).toFixed(2)),
+        inventoryId: removalBatch.inventoryId,
+        batchId: removalBatch.id,
+        batchNo: removalBatch.no,
+        note: [removalForm.note.trim(), batchNote].filter(Boolean).join(' — '),
       });
-      setIsRemovalOpen(false);
-      setRemovalForm({
-        species: '',
-        batchId: '',
-        batchDate: '',
-        pricePerKg: '',
-        quantityKg: '',
-        reason: 'spoiled',
-        note: '',
-      });
+      closeRemoval();
     } catch (error) {
       alert('Database Error: ' + error.message);
     } finally {
@@ -1032,9 +963,8 @@ const InventoryPage = () => {
     const entry = findCatalogEntry(speciesName);
     if (!entry) return;
     setNewCatch({
+      ...newCatch,
       species: entry.name,
-      weight: newCatch.weight,
-      landingPrice: newCatch.landingPrice,
       price: String(entry.pricePerKg),
       category: categoryFromIconKey(entry.iconKey),
     });
@@ -1045,7 +975,7 @@ const InventoryPage = () => {
       <div className="flex flex-wrap justify-between items-start gap-4 mb-6">
         <div className="flex flex-wrap gap-2 text-xs">
           <span className="bg-slate-100 text-slate-700 px-3 py-1 rounded-full font-bold">
-            {inventory.length} batch{inventory.length === 1 ? '' : 'es'}
+            {inStockBatchCount} batch{inStockBatchCount === 1 ? '' : 'es'} in stock
           </span>
           <span className="bg-emerald-50 text-emerald-800 px-3 py-1 rounded-full font-bold">
             {inStockItems.length} species with stock
@@ -1315,8 +1245,13 @@ const InventoryPage = () => {
             <tbody>
               {sortedInventory.map((item) => {
                 const category = resolveSeafoodCategory(item.species, item.category);
+                const batches = inStockBatchesOf(item);
+                const landingPrices = batches.map((batch) => batch.landingPrice).filter((price) => price != null);
+                const lowestLanding = Math.min(...landingPrices);
+                const highestLanding = Math.max(...landingPrices);
                 return (
-                <tr key={item.id} className="border-b hover:bg-slate-50/50">
+                <Fragment key={item.id}>
+                <tr className={`hover:bg-slate-50/50 ${batches.length > 0 ? '' : 'border-b'}`}>
                   <td className="p-4 font-semibold text-slate-800">{item.species}</td>
                   <td className="p-4">
                     <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold border ${categoryBadgeClass(category)}`}>
@@ -1326,9 +1261,9 @@ const InventoryPage = () => {
                   </td>
                   <td className="p-4 text-slate-600">{item.weight} kg</td>
                   <td className="p-4 text-amber-900 text-sm whitespace-nowrap">
-                    {landingPriceOf(item) != null
-                      ? `RM ${landingPriceOf(item).toFixed(2)}`
-                      : <span className="text-slate-400">Not set</span>}
+                    {landingPrices.length === 0
+                      ? <span className="text-slate-400">{batches.length > 0 ? 'Not set' : '—'}</span>
+                      : `RM ${lowestLanding.toFixed(2)}${highestLanding > lowestLanding ? ` – ${highestLanding.toFixed(2)}` : ''}`}
                   </td>
                   <td className="p-4">
                     {/* Daily market price — syncs to mobile Market tab */}
@@ -1361,6 +1296,25 @@ const InventoryPage = () => {
                     </div>
                   </td>
                 </tr>
+                {batches.length > 0 && (
+                  <tr className="border-b">
+                    <td colSpan={8} className="px-4 pb-4 pt-0">
+                      <ul className="flex flex-wrap gap-2">
+                        {batches.map((batch) => (
+                          <li key={batch.id} className="border border-slate-200 bg-slate-50 rounded-lg px-3 py-1.5 text-xs text-slate-600">
+                            <strong className="text-slate-800">{batchName(batch)}</strong>
+                            {' · '}{batch.receivedDate}
+                            {' · '}<strong className="text-slate-800">{batch.weightKg.toFixed(1)} kg</strong>
+                            {' · '}{batch.landingPrice != null
+                              ? `landing RM ${batch.landingPrice.toFixed(2)}/kg`
+                              : 'landing not set'}
+                          </li>
+                        ))}
+                      </ul>
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
                 );
               })}
             </tbody>
@@ -1374,7 +1328,7 @@ const InventoryPage = () => {
             <h3 className="text-xl font-bold mb-2 text-slate-800">Record spoilage or loss</h3>
             <p className="text-sm text-slate-500 mb-6">
               Choose a batch still in stock. Loss value always uses that batch&apos;s <strong>landing / farm-gate</strong> cost
-              (set via Edit on inventory). Daily market price is not used.
+              (set when the catch is added, or via Edit). Daily market price is not used.
             </p>
             <form onSubmit={handleStockRemoval} className="space-y-4">
               <div>
@@ -1382,15 +1336,7 @@ const InventoryPage = () => {
                 <select
                   required
                   value={removalForm.species}
-                  onChange={(e) => setRemovalForm({
-                    species: e.target.value,
-                    batchId: '',
-                    batchDate: '',
-                    pricePerKg: '',
-                    quantityKg: '',
-                    reason: removalForm.reason,
-                    note: removalForm.note,
-                  })}
+                  onChange={(e) => handleRemovalSpeciesChange(e.target.value)}
                   className="w-full border p-3 rounded-xl bg-white"
                 >
                   <option value="">Select in-stock item...</option>
@@ -1402,65 +1348,20 @@ const InventoryPage = () => {
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-1">
-                  Stock batch (date · landing RM/kg)
-                </label>
-                <select
-                  required
-                  disabled={!removalForm.species}
-                  value={removalForm.batchId}
-                  onChange={(e) => applyRemovalBatch(e.target.value)}
-                  className="w-full border p-3 rounded-xl bg-white disabled:bg-slate-50"
-                >
-                  <option value="">
-                    {removalForm.species
-                      ? (removalPriceBatches.length
-                        ? 'Select in-stock batch...'
-                        : 'No stock left for this species')
-                      : 'Select a species first'}
-                  </option>
-                  {removalPriceBatches.map((batch) => (
-                    <option key={batch.id} value={batch.id}>
-                      {batch.label}
-                    </option>
-                  ))}
-                </select>
+                <p className="text-xs font-bold text-slate-500 uppercase mb-1">Stock batch</p>
+                <BatchPicker
+                  name="removal-batch"
+                  batches={removalBatches}
+                  value={removalForm.batchKey}
+                  onChange={(batchKey) => setRemovalForm({ ...removalForm, batchKey, quantityKg: '' })}
+                  emptyText={removalForm.species ? 'No stock left for this species' : 'Select a species first'}
+                />
+                {removalBatch && removalBatch.landingPrice == null && (
+                  <p className="text-xs text-amber-700 font-semibold mt-2">
+                    Landing price missing. Open Edit on this inventory row, save landing / farm-gate, then try again.
+                  </p>
+                )}
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Batch date</label>
-                  <input
-                    type="date"
-                    required
-                    disabled={!removalForm.batchId}
-                    value={removalForm.batchDate}
-                    onChange={(e) => setRemovalForm({ ...removalForm, batchDate: e.target.value })}
-                    className="w-full border p-3 rounded-xl disabled:bg-slate-50"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-amber-700 uppercase mb-1">Landing / farm-gate (RM/kg)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    required
-                    readOnly
-                    disabled={!removalForm.batchId || selectedRemovalBatch?.landingPrice == null}
-                    value={removalForm.pricePerKg}
-                    className="w-full border border-amber-200 p-3 rounded-xl bg-amber-50/50 disabled:bg-slate-50 text-amber-950 font-semibold"
-                    title="Taken from inventory landing price (Edit). Not editable here."
-                  />
-                </div>
-              </div>
-              {removalForm.batchId && selectedRemovalBatch && (
-                <p className="text-xs text-slate-500 -mt-2">
-                  Daily market on this batch: RM {(selectedRemovalBatch.dailyPrice || 0).toFixed(2)}/kg (not used for loss value)
-                  {selectedRemovalBatch.landingPrice == null
-                    ? ' · Landing price missing — open Edit on this inventory row, save landing / farm-gate, then try again.'
-                    : ' · Loss value locked to this landing price.'}
-                </p>
-              )}
               <div>
                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Reason</label>
                 <select
@@ -1483,19 +1384,19 @@ const InventoryPage = () => {
                   min="0.1"
                   max={removalMaxKg || undefined}
                   required
-                  disabled={!removalForm.batchId}
+                  disabled={!removalBatch}
                   value={removalForm.quantityKg}
                   onChange={(e) => setRemovalForm({ ...removalForm, quantityKg: e.target.value })}
                   className="w-full border p-3 rounded-xl disabled:bg-slate-50"
                 />
               </div>
-              {removalForm.batchId && (
+              {removalBatch?.landingPrice != null && (
                 <div className="rounded-xl border border-orange-100 bg-orange-50 px-4 py-3 text-sm text-orange-900">
                   <p className="font-bold">Loss value (landing / farm-gate)</p>
                   <p className="mt-1">
-                    {parseFloat(removalForm.quantityKg) > 0
-                      ? `${parseFloat(removalForm.quantityKg).toFixed(1)} kg × RM ${(parseFloat(removalForm.pricePerKg) || 0).toFixed(2)}/kg = RM ${removalLedgerValue.toFixed(2)}`
-                      : `Uses landing RM ${(parseFloat(removalForm.pricePerKg) || 0).toFixed(2)}/kg`}
+                    {removalQuantityKg > 0
+                      ? `${removalQuantityKg.toFixed(1)} kg × RM ${removalBatch.landingPrice.toFixed(2)}/kg = RM ${(removalQuantityKg * removalBatch.landingPrice).toFixed(2)}`
+                      : `Uses landing RM ${removalBatch.landingPrice.toFixed(2)}/kg`}
                   </p>
                 </div>
               )}
@@ -1512,25 +1413,14 @@ const InventoryPage = () => {
               <div className="flex justify-end gap-3 mt-6">
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsRemovalOpen(false);
-                    setRemovalForm({
-                      species: '',
-                      batchId: '',
-                      batchDate: '',
-                      pricePerKg: '',
-                      quantityKg: '',
-                      reason: 'spoiled',
-                      note: '',
-                    });
-                  }}
+                  onClick={closeRemoval}
                   className="px-5 py-2 font-bold text-slate-500 hover:bg-slate-100 rounded-xl"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={isRemoving || !removalForm.batchId}
+                  disabled={isRemoving || !removalBatch}
                   className="px-5 py-2 bg-orange-500 text-white font-bold rounded-xl shadow-lg hover:bg-orange-600 disabled:bg-slate-300"
                 >
                   {isRemoving ? 'Saving...' : 'Confirm removal'}
@@ -1543,9 +1433,10 @@ const InventoryPage = () => {
 
       {isModalOpen && (
         <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-50">
-          <div className="bg-white w-full max-w-md rounded-2xl p-8 shadow-2xl">
+          <div className="bg-white w-full max-w-md rounded-2xl p-8 shadow-2xl max-h-[90vh] overflow-y-auto">
             <h3 className="text-xl font-bold mb-2 text-slate-800">Log New Catch</h3>
             <p className="text-sm text-slate-500 mb-6">
+              Saved as its own batch, even if this species is already in stock.
               Landing / farm-gate is what you paid. Daily market is the selling price shown in the mobile Market tab.
             </p>
             <form onSubmit={handleAddCatch} className="space-y-4">
@@ -1591,6 +1482,16 @@ const InventoryPage = () => {
                     </option>
                   ))}
                 </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Received date</label>
+                <input
+                  type="date"
+                  required
+                  value={newCatch.receivedDate}
+                  onChange={e => setNewCatch({ ...newCatch, receivedDate: e.target.value })}
+                  className="w-full border p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                />
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Weight (kg)</label>
@@ -1643,7 +1544,7 @@ const InventoryPage = () => {
 
       {editItem && (
         <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-50">
-          <div className="bg-white w-full max-w-md rounded-2xl p-8 shadow-2xl">
+          <div className="bg-white w-full max-w-md rounded-2xl p-8 shadow-2xl max-h-[90vh] overflow-y-auto">
             <h3 className="text-xl font-bold mb-6 text-slate-800">Edit Inventory Item</h3>
             <form onSubmit={handleUpdateItem} className="space-y-4">
               <div>
@@ -1663,35 +1564,68 @@ const InventoryPage = () => {
                 </datalist>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Current Stock (kg)</label>
-                <input type="number" step="0.1" required value={editItem.weight} onChange={e => setEditItem({ ...editItem, weight: e.target.value })} className="w-full border p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500" />
+                <p className="text-xs font-bold text-slate-500 uppercase mb-1">Batches in stock</p>
+                {editItem.batches.length === 0 && (
+                  <p className="text-sm text-slate-400 border border-dashed border-slate-200 rounded-xl p-3">
+                    No stock left. Use + Add Catch to add a new batch.
+                  </p>
+                )}
+                <div className="space-y-2">
+                  {editItem.batches.map((batch) => (
+                    <fieldset key={batch.id} className="border border-slate-200 rounded-xl p-3">
+                      <legend className="text-xs font-bold text-slate-700 px-1">{batchName(batch)}</legend>
+                      <div className="grid grid-cols-3 gap-2">
+                        <label className="text-[11px] font-bold text-slate-500">
+                          Received
+                          <input
+                            type="date"
+                            required
+                            value={batch.receivedDate}
+                            onChange={e => updateEditBatch(batch.id, { receivedDate: e.target.value })}
+                            className="mt-1 w-full border p-2 rounded-lg text-sm font-normal text-slate-800"
+                          />
+                        </label>
+                        <label className="text-[11px] font-bold text-slate-500">
+                          Stock (kg)
+                          <input
+                            type="number"
+                            step="0.1"
+                            min="0"
+                            required
+                            value={batch.weightKg}
+                            onChange={e => updateEditBatch(batch.id, { weightKg: e.target.value })}
+                            className="mt-1 w-full border p-2 rounded-lg text-sm font-normal text-slate-800"
+                          />
+                        </label>
+                        <label className="text-[11px] font-bold text-amber-700">
+                          Landing (RM/kg)
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            required
+                            value={batch.landingPrice}
+                            onChange={e => updateEditBatch(batch.id, { landingPrice: e.target.value })}
+                            className="mt-1 w-full border border-amber-200 p-2 rounded-lg text-sm font-normal text-slate-800"
+                          />
+                        </label>
+                      </div>
+                    </fieldset>
+                  ))}
+                </div>
               </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-bold text-amber-700 uppercase mb-1">Landing / farm-gate (RM/kg)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    required
-                    value={editItem.landingPrice}
-                    onChange={e => setEditItem({ ...editItem, landingPrice: e.target.value })}
-                    className="w-full border border-amber-200 p-3 rounded-xl outline-none focus:ring-2 focus:ring-amber-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-blue-700 uppercase mb-1">Daily market (RM/kg)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    required
-                    value={editItem.price}
-                    onChange={e => setEditItem({ ...editItem, price: e.target.value })}
-                    className="w-full border border-blue-200 p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                  <p className="text-[11px] text-slate-500 mt-1">Shown in mobile Market</p>
-                </div>
+              <div>
+                <label className="block text-xs font-bold text-blue-700 uppercase mb-1">Daily market (RM/kg)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={editItem.price}
+                  onChange={e => setEditItem({ ...editItem, price: e.target.value })}
+                  className="w-full border border-blue-200 p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">Shown in mobile Market</p>
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Category</label>
@@ -1710,7 +1644,7 @@ const InventoryPage = () => {
               <div>
                 <label className="block text-xs font-bold text-slate-500 uppercase mb-1">Stock status</label>
                 <div className="flex items-center gap-2 border border-slate-200 rounded-xl px-3 py-3 bg-slate-50">
-                  <StatusBadge status={stockStatusForWeight(parseFloat(editItem.weight) || 0)} />
+                  <StatusBadge status={stockStatusForWeight(editTotalKg)} />
                   <span className="text-xs text-slate-500">
                     Auto from kg — in stock &gt;{LOW_STOCK_THRESHOLD_KG} kg, low stock 1–{LOW_STOCK_THRESHOLD_KG} kg, 0 kg = out of stock
                   </span>
@@ -1857,7 +1791,6 @@ const UserManagementPage = () => {
                 <th className="p-4">Email</th>
                 <th className="p-4">Phone</th>
                 <th className="p-4">Join Date</th>
-                <th className="p-4 text-center">Orders</th>
                 <th className="p-4 text-center">Status</th>
                 <th className="p-4 text-center rounded-tr-lg">Action</th>
               </tr>
@@ -1869,7 +1802,6 @@ const UserManagementPage = () => {
                   <td className="p-4 text-blue-600">{user.email}</td>
                   <td className="p-4 text-slate-600">{user.phone || user.phoneNum || '-'}</td>
                   <td className="p-4 text-slate-600">{user.createdAt?.toDate ? user.createdAt.toDate().toLocaleDateString() : '-'}</td>
-                  <td className="p-4 text-center text-slate-600">{user.totalOrders || 0}</td>
                   <td className="p-4 text-center">
                     <span className={`py-1 px-3 rounded-full text-xs font-bold ${user.status === 'Active' ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>
                       {user.status}
@@ -1902,7 +1834,7 @@ const UserManagementPage = () => {
 
       {isEditModalOpen && editUser && (
         <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center z-50">
-          <div className="bg-white w-full max-w-md rounded-2xl p-8 shadow-2xl">
+          <div className="bg-white w-full max-w-md rounded-2xl p-8 shadow-2xl max-h-[90vh] overflow-y-auto">
             <h3 className="text-xl font-bold mb-6 text-slate-800">Edit Customer</h3>
             <form onSubmit={handleUpdateUser} className="space-y-4">
               <div>
@@ -1944,6 +1876,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
   const [saleForm, setSaleForm] = useState({
     saleDate: today,
     species: '',
+    batchKey: '',
     quantityKg: '',
     pricePerKg: '',
   });
@@ -1973,17 +1906,22 @@ const SalesRecordsPage = ({ orders, inventory }) => {
     [availableInventory, saleForm.species]
   );
 
-  const maxQuantityKg = selectedItem ? parseFloat(selectedItem.weight || 0) : 0;
+  const saleBatches = useMemo(
+    () => batchOptionsForSpecies(inventory, saleForm.species),
+    [inventory, saleForm.species],
+  );
+  const saleBatch = saleBatches.find((batch) => batch.key === saleForm.batchKey) || null;
+  const maxQuantityKg = saleBatch?.weightKg ?? 0;
 
   const resolvedQuantityKg = useMemo(() => {
     const price = parseFloat(saleForm.pricePerKg) || 0;
     if (quantityMode === 'amount') {
       const amount = parseFloat(saleAmountRm) || 0;
       if (price <= 0) return 0;
-      return Math.min(Number((amount / price).toFixed(2)), maxQuantityKg);
+      return Number((amount / price).toFixed(2));
     }
     return parseFloat(saleForm.quantityKg) || 0;
-  }, [quantityMode, saleAmountRm, saleForm.quantityKg, saleForm.pricePerKg, maxQuantityKg]);
+  }, [quantityMode, saleAmountRm, saleForm.quantityKg, saleForm.pricePerKg]);
 
   const totalAmount = useMemo(() => {
     if (quantityMode === 'amount') {
@@ -2041,9 +1979,11 @@ const SalesRecordsPage = ({ orders, inventory }) => {
 
   const handleSpeciesChange = (species) => {
     const item = availableInventory.find(inv => normalizeSpeciesName(inv.species) === normalizeSpeciesName(species));
+    const batches = batchOptionsForSpecies(inventory, species);
     setSaleForm(prev => ({
       ...prev,
       species,
+      batchKey: batches.length === 1 ? batches[0].key : '',
       quantityKg: '',
       pricePerKg: item ? String(item.price) : '',
     }));
@@ -2088,6 +2028,10 @@ const SalesRecordsPage = ({ orders, inventory }) => {
       alert('Please select a seafood item that is available in inventory and pricing.');
       return;
     }
+    if (!saleBatch) {
+      alert('Select the stock batch this sale comes from.');
+      return;
+    }
     const quantity = resolvedQuantityKg;
     if (quantityMode === 'amount') {
       const amount = parseFloat(saleAmountRm) || 0;
@@ -2103,7 +2047,9 @@ const SalesRecordsPage = ({ orders, inventory }) => {
       return;
     }
     if (quantity > maxQuantityKg) {
-      alert(`Cannot sell more than available stock (${maxQuantityKg.toFixed(1)} kg).`);
+      alert(
+        `${batchName(saleBatch)} only has ${maxQuantityKg.toFixed(1)} kg left, and this sale needs ${quantity.toFixed(1)} kg. Record the rest as another sale from a different batch.`,
+      );
       return;
     }
     if (paidNowValue == null || paidNowValue < 0) {
@@ -2136,13 +2082,16 @@ const SalesRecordsPage = ({ orders, inventory }) => {
 
     setIsSaving(true);
     try {
-      await deductInventoryStock(inventory, saleForm.species, quantity);
+      await deductInventoryStockFromBatch(saleBatch.inventoryId, saleBatch.id, quantity);
 
       const saleRef = generateSaleReference(saleForm.saleDate);
       const orderRef = await addDoc(collection(db, "orders"), {
         saleRef,
         saleDate: saleForm.saleDate,
         species: formatSpeciesLabel(saleForm.species),
+        inventoryId: saleBatch.inventoryId,
+        batchId: saleBatch.id,
+        batchNo: saleBatch.no,
         quantityKg: quantity,
         pricePerKg: parseFloat(saleForm.pricePerKg),
         totalAmount,
@@ -2168,13 +2117,16 @@ const SalesRecordsPage = ({ orders, inventory }) => {
         inputMode: quantityMode,
         movementDate: saleForm.saleDate,
         orderId: orderRef.id,
+        inventoryId: saleBatch.inventoryId,
+        batchId: saleBatch.id,
+        batchNo: saleBatch.no,
         reference: saleRef,
         note: quantityMode === 'amount'
-          ? `${saleRef}: RM ${totalAmount.toFixed(2)} (≈ ${quantity.toFixed(1)} kg)`
-          : `${saleRef}: ${quantity.toFixed(1)} kg sold`,
+          ? `${saleRef}: RM ${totalAmount.toFixed(2)} (≈ ${quantity.toFixed(1)} kg) · ${batchName(saleBatch)}`
+          : `${saleRef}: ${quantity.toFixed(1)} kg sold · ${batchName(saleBatch)}`,
       });
 
-      setSaleForm({ saleDate: today, species: '', quantityKg: '', pricePerKg: '' });
+      setSaleForm({ saleDate: today, species: '', batchKey: '', quantityKg: '', pricePerKg: '' });
       setSaleAmountRm('');
       setQuantityMode('weight');
       setBuyerName('');
@@ -2203,6 +2155,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
     setEditForm({
       saleDate: order.saleDate || getOrderDateKey(order) || today,
       species: order.species || '',
+      batchKey: order.batchId ? `${order.inventoryId}:${order.batchId}` : '',
       quantityKg: String(parseFloat(order.quantityKg) || 0),
       pricePerKg: String(parseFloat(order.pricePerKg) || 0),
       buyerName: order.buyerName === 'Walk-in' ? '' : (order.buyerName || ''),
@@ -2212,6 +2165,29 @@ const SalesRecordsPage = ({ orders, inventory }) => {
       dueDate: order.dueDate || '',
       creditNotes: order.creditNotes || '',
     });
+  };
+
+  // Batches to choose from while editing, counting the kg this sale would give back.
+  const editInventory = useMemo(
+    () => (editingOrder ? inventoryWithSaleReturned(inventory, editingOrder) : inventory),
+    [inventory, editingOrder],
+  );
+  const editBatches = useMemo(
+    () => batchOptionsForSpecies(editInventory, editForm?.species),
+    [editInventory, editForm?.species],
+  );
+  const editBatch = editBatches.find((batch) => batch.key === editForm?.batchKey) || null;
+  // Sales saved before batches have none on record; only a species change makes one required.
+  const editNeedsBatch = Boolean(editingOrder?.batchId)
+    || normalizeSpeciesName(editingOrder?.species) !== normalizeSpeciesName(editForm?.species);
+
+  const handleEditSpeciesChange = (species) => {
+    const batches = batchOptionsForSpecies(editInventory, species);
+    setEditForm((prev) => ({
+      ...prev,
+      species,
+      batchKey: batches.length === 1 ? batches[0].key : '',
+    }));
   };
 
   const closeEditSale = () => {
@@ -2262,16 +2238,20 @@ const SalesRecordsPage = ({ orders, inventory }) => {
     const speciesChanged =
       normalizeSpeciesName(oldSpecies) !== normalizeSpeciesName(newSpecies);
 
-    if (qtyChanged || speciesChanged) {
-      const stockRow = consolidateInventoryBySpecies(inventory).find(
-        i => normalizeSpeciesName(i.species) === normalizeSpeciesName(newSpecies),
-      );
-      const availableKg = stockRow ? parseFloat(stockRow.weight || 0) : 0;
-      const sameSpecies = !speciesChanged;
-      const extraNeeded = sameSpecies ? Math.max(0, newQty - oldQty) : newQty;
-      if (extraNeeded > availableKg + 0.0001) {
+    const batchChanged = Boolean(editBatch)
+      && (editBatch.inventoryId !== editingOrder.inventoryId || editBatch.id !== editingOrder.batchId);
+    const stockChanged = qtyChanged || speciesChanged || batchChanged;
+
+    if (stockChanged) {
+      if (editNeedsBatch && !editBatch) {
+        alert('Select the stock batch this sale comes from.');
+        return;
+      }
+      const availableKg = (editBatch ? [editBatch] : editBatches)
+        .reduce((sum, batch) => sum + batch.weightKg, 0);
+      if (newQty > availableKg + 0.0001) {
         alert(
-          `Not enough stock for ${newSpecies}. Available ${availableKg.toFixed(1)} kg, need ${extraNeeded.toFixed(1)} kg more.`,
+          `Not enough stock in ${editBatch ? batchName(editBatch) : newSpecies}. Available ${availableKg.toFixed(1)} kg, need ${newQty.toFixed(1)} kg.`,
         );
         return;
       }
@@ -2293,17 +2273,25 @@ const SalesRecordsPage = ({ orders, inventory }) => {
 
     setIsUpdating(true);
     try {
-      if (qtyChanged || speciesChanged) {
+      if (stockChanged) {
         await adjustStockForSaleCorrection(
           inventory,
-          oldSpecies,
-          oldQty,
-          newSpecies,
-          newQty,
+          { ...editingOrder, quantityKg: oldQty },
+          {
+            species: newSpecies,
+            quantityKg: newQty,
+            inventoryId: editBatch?.inventoryId,
+            batchId: editBatch?.id,
+          },
         );
       }
+      const batchFields = editBatch
+        ? { inventoryId: editBatch.inventoryId, batchId: editBatch.id, batchNo: editBatch.no }
+        : {};
+      const batchNote = editBatch ? ` · ${batchName(editBatch)}` : '';
 
       await updateDoc(doc(db, 'orders', editingOrder.id), {
+        ...batchFields,
         saleDate: newDate,
         species: newSpecies,
         quantityKg: Number(newQty.toFixed(2)),
@@ -2322,6 +2310,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
 
       const ref = editingOrder.saleRef || editingOrder.id;
       await patchSaleInventoryHistory(editingOrder.id, {
+        ...batchFields,
         movementDate: newDate,
         species: newSpecies,
         quantityKg: Number(newQty.toFixed(2)),
@@ -2330,8 +2319,8 @@ const SalesRecordsPage = ({ orders, inventory }) => {
         totalAmountRm: newTotal,
         note:
           editingOrder.inputMode === 'amount'
-            ? `${ref}: RM ${newTotal.toFixed(2)} (≈ ${newQty.toFixed(1)} kg) — edited`
-            : `${ref}: ${newQty.toFixed(1)} kg sold — edited`,
+            ? `${ref}: RM ${newTotal.toFixed(2)} (≈ ${newQty.toFixed(1)} kg)${batchNote} — edited`
+            : `${ref}: ${newQty.toFixed(1)} kg sold${batchNote} — edited`,
       });
 
       closeEditSale();
@@ -2351,12 +2340,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
     try {
       const qty = parseFloat(order.quantityKg) || 0;
       if (qty > 0) {
-        await restoreInventoryStock(
-          inventory,
-          order.species,
-          qty,
-          parseFloat(order.pricePerKg) || null,
-        );
+        await restoreSaleStock(inventory, order);
         await recordInventoryHistory({
           type: 'sale_void',
           direction: 'in',
@@ -2366,8 +2350,11 @@ const SalesRecordsPage = ({ orders, inventory }) => {
           totalAmountRm: getOrderTotal(order),
           movementDate: order.saleDate || formatLocalDate(new Date()),
           orderId: order.id,
+          inventoryId: order.inventoryId,
+          batchId: order.batchId,
+          batchNo: order.batchNo,
           reference: ref,
-          note: `Admin deleted sale ${ref} — ${qty.toFixed(1)} kg restored to stock`,
+          note: `Admin deleted sale ${ref} — ${qty.toFixed(1)} kg restored to ${order.batchNo ? batchName({ no: order.batchNo }) : 'stock'}`,
         });
       } else {
         await recordInventoryHistory({
@@ -2420,6 +2407,19 @@ const SalesRecordsPage = ({ orders, inventory }) => {
             )}
           </div>
           <div>
+            <p className="text-xs font-bold text-slate-500 uppercase mb-1">Stock batch</p>
+            <BatchPicker
+              name="sale-batch"
+              batches={saleBatches}
+              value={saleForm.batchKey}
+              onChange={(batchKey) => {
+                setSaleForm({ ...saleForm, batchKey, quantityKg: '' });
+                setSaleAmountRm('');
+              }}
+              emptyText="Select a seafood item first"
+            />
+          </div>
+          <div>
             <label className="block text-xs font-bold text-slate-500 uppercase mb-2">Quantity sold</label>
             <div className="flex gap-2 mb-3">
               <button
@@ -2437,9 +2437,9 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                 By amount (RM)
               </button>
             </div>
-            {selectedItem && (
+            {saleBatch && (
               <span className="text-xs text-slate-500 font-semibold block mb-2">
-                In stock: {maxQuantityKg.toFixed(1)} kg @ RM {Number(selectedItem.price).toFixed(2)}/kg
+                {batchName(saleBatch)}: {maxQuantityKg.toFixed(1)} kg @ RM {Number(selectedItem.price).toFixed(2)}/kg
               </span>
             )}
             {quantityMode === 'weight' ? (
@@ -2449,7 +2449,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                   min="0"
                   max={maxQuantityKg || 0}
                   step="0.1"
-                  disabled={!selectedItem}
+                  disabled={!saleBatch}
                   value={Math.min(parseFloat(saleForm.quantityKg) || 0, maxQuantityKg)}
                   onChange={e => handleQuantitySliderChange(e.target.value)}
                   className="w-full accent-blue-600 disabled:opacity-40"
@@ -2459,7 +2459,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                   inputMode="decimal"
                   autoComplete="off"
                   required
-                  disabled={!selectedItem}
+                  disabled={!saleBatch}
                   placeholder="e.g. 2.5"
                   value={saleForm.quantityKg}
                   onChange={e => handleQuantityInputChange(e.target.value)}
@@ -2467,7 +2467,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                   className="w-full border p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 mt-2 disabled:bg-slate-100"
                 />
                 <p className="text-xs text-slate-500 mt-1">
-                  Type kg directly (decimals OK). Max {maxQuantityKg.toFixed(1)} kg in stock — or use the slider above.
+                  Type kg directly (decimals OK). Max {maxQuantityKg.toFixed(1)} kg in this batch — or use the slider above.
                 </p>
               </>
             ) : (
@@ -2477,15 +2477,15 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                   step="0.01"
                   min="0"
                   required
-                  disabled={!selectedItem}
+                  disabled={!saleBatch}
                   placeholder="e.g. 150.00"
                   value={saleAmountRm}
                   onChange={e => setSaleAmountRm(e.target.value)}
                   className="w-full border p-3 rounded-xl outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-slate-100"
                 />
-                {selectedItem && parseFloat(saleAmountRm) > 0 && (
+                {saleBatch && parseFloat(saleAmountRm) > 0 && (
                   <p className="text-xs text-blue-700 font-semibold mt-2">
-                    ≈ {resolvedQuantityKg.toFixed(1)} kg deducted from stock
+                    ≈ {resolvedQuantityKg.toFixed(1)} kg deducted from {batchName(saleBatch)}
                   </p>
                 )}
               </>
@@ -2681,7 +2681,12 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                         )}
                       </td>
                       <td className="p-3 text-slate-600 text-sm whitespace-nowrap">{order.buyerPhone || '—'}</td>
-                      <td className="p-3 font-semibold text-slate-800 max-w-[120px] truncate" title={order.species}>{order.species}</td>
+                      <td className="p-3 font-semibold text-slate-800 max-w-[120px] truncate" title={order.species}>
+                        {order.species}
+                        {order.batchNo && (
+                          <span className="block text-[10px] font-normal text-slate-500">{batchName({ no: order.batchNo })}</span>
+                        )}
+                      </td>
                       <td className="p-3 text-slate-600 whitespace-nowrap">
                         {order.quantityKg} kg
                         {order.inputMode === 'amount' && (
@@ -2767,7 +2772,7 @@ const SalesRecordsPage = ({ orders, inventory }) => {
 
               <AlertBanner variant="info" title="Date and corrections">
                 Changing the sale date updates this row, monthly reports, and the stock ledger line for this sale.
-                If you change kg or species, stock is adjusted automatically.
+                If you change kg, species or batch, stock is adjusted automatically.
               </AlertBanner>
 
               <div>
@@ -2786,13 +2791,29 @@ const SalesRecordsPage = ({ orders, inventory }) => {
                 <select
                   required
                   value={editForm.species}
-                  onChange={e => setEditForm({ ...editForm, species: e.target.value })}
+                  onChange={e => handleEditSpeciesChange(e.target.value)}
                   className="w-full border p-3 rounded-xl bg-white"
                 >
                   {speciesOptionsForEdit.map(name => (
                     <option key={name} value={name}>{name}</option>
                   ))}
                 </select>
+              </div>
+
+              <div>
+                <p className="text-xs font-bold text-slate-500 uppercase mb-1">Stock batch</p>
+                <BatchPicker
+                  name="edit-sale-batch"
+                  batches={editBatches}
+                  value={editForm.batchKey}
+                  onChange={(batchKey) => setEditForm({ ...editForm, batchKey })}
+                  required={editNeedsBatch}
+                  emptyText="No stock left for this species"
+                />
+                <p className="text-xs text-slate-500 mt-1">
+                  Kg left includes this sale&apos;s own kg.
+                  {!editNeedsBatch && ' This older sale has no batch on record; choosing one is optional.'}
+                </p>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
