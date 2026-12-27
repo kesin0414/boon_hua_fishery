@@ -1,0 +1,8 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "npm ci --prefix boonhua_web",
+  "buildCommand": "npm run build --prefix boonhua_web",
+  "outputDirectory": "boonhua_web/dist",
+  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
+}
