@@ -4,10 +4,10 @@ import {
   addDoc,
   updateDoc,
   doc,
-  getDoc,
   getDocs,
   query,
   where,
+  runTransaction,
   serverTimestamp,
 } from 'firebase/firestore';
 import { formatLocalDate } from '../utils/dateUtils';
@@ -15,95 +15,109 @@ import {
   formatSpeciesLabel,
   normalizeSpeciesName,
   findInventoryMatches,
-  stockStatusForWeight,
+  landingPriceOf,
 } from '../domain/InventorySpecies';
+import {
+  addBatch,
+  batchName,
+  batchesOf,
+  deductFromBatch,
+  deductOldestFirst,
+  findSaleRow,
+  inventoryFieldsForBatches,
+  returnToBatch,
+} from '../domain/StockBatch';
 import { MOVEMENT_OUT_TYPES } from '../domain/InventoryMovement';
 
 export class InventoryService {
-  async deductStock(inventory, species, quantityKg) {
-    const matches = findInventoryMatches(inventory, species)
-      .filter((item) => parseFloat(item.weight || 0) > 0)
-      .sort((a, b) => parseFloat(b.weight || 0) - parseFloat(a.weight || 0));
-
-    let remaining = quantityKg;
-    for (const item of matches) {
-      if (remaining <= 0) break;
-      const current = parseFloat(item.weight || 0);
-      const deduct = Math.min(current, remaining);
-      const nextWeight = Number((current - deduct).toFixed(1));
-      remaining = Number((remaining - deduct).toFixed(3));
-      await updateDoc(doc(db, 'inventory', item.id), {
-        weight: nextWeight,
-        status: stockStatusForWeight(nextWeight),
-        updatedAt: serverTimestamp(),
+  /**
+   * Change the batches of one or more inventory rows in one transaction, so two
+   * admins saving together cannot overwrite each other's stock.
+   * changes: [{ inventoryId, apply: (batches, row) => batches, fields?: extra row fields }]
+   */
+  async changeBatches(changes) {
+    await runTransaction(db, async (transaction) => {
+      const ids = [...new Set(changes.map((change) => change.inventoryId))];
+      const rows = new Map();
+      for (const id of ids) {
+        const snap = await transaction.get(doc(db, 'inventory', id));
+        if (!snap.exists()) throw new Error('Selected stock record was not found.');
+        const row = { id, ...snap.data() };
+        rows.set(id, { row, batches: batchesOf(row), fields: {} });
+      }
+      changes.forEach(({ inventoryId, apply, fields }) => {
+        const entry = rows.get(inventoryId);
+        entry.batches = apply(entry.batches, entry.row);
+        Object.assign(entry.fields, fields);
       });
-    }
-
-    if (remaining > 0.0001) {
-      throw new Error(
-        `Could not deduct full quantity. ${remaining.toFixed(1)} kg still unallocated in inventory.`,
-      );
-    }
-  }
-
-  /** Deduct kg from one inventory batch (used when spoilage is tied to a landing-price batch). */
-  async deductStockFromBatch(inventoryId, quantityKg) {
-    const qty = parseFloat(quantityKg) || 0;
-    if (!inventoryId || qty <= 0) {
-      throw new Error('Select a stock batch and a valid weight to remove.');
-    }
-    const docSnap = await getDoc(doc(db, 'inventory', inventoryId));
-    if (!docSnap.exists()) {
-      throw new Error('Selected stock batch was not found.');
-    }
-    const data = docSnap.data();
-    const current = parseFloat(data.weight || 0);
-    if (qty > current + 0.0001) {
-      throw new Error(
-        `Cannot remove more than this batch holds (${current.toFixed(1)} kg).`,
-      );
-    }
-    const nextWeight = Number((current - qty).toFixed(1));
-    await updateDoc(doc(db, 'inventory', inventoryId), {
-      weight: nextWeight,
-      status: stockStatusForWeight(nextWeight),
-      updatedAt: serverTimestamp(),
+      rows.forEach(({ row, batches, fields }, id) => {
+        transaction.update(doc(db, 'inventory', id), {
+          ...inventoryFieldsForBatches(batches, landingPriceOf(row)),
+          ...fields,
+          updatedAt: serverTimestamp(),
+        });
+      });
     });
   }
 
-  async restoreStock(inventory, species, quantityKg, pricePerKg = null) {
-    const label = formatSpeciesLabel(species);
-    const matches = findInventoryMatches(inventory, species);
-    const addQty = parseFloat(quantityKg) || 0;
-    if (addQty <= 0) return;
-
-    if (matches.length === 0) {
-      const price = pricePerKg != null && !Number.isNaN(pricePerKg) ? pricePerKg : 0;
-      await addDoc(collection(db, 'inventory'), {
-        species: label,
-        weight: Number(addQty.toFixed(1)),
+  /** Save a new catch as its own batch. Returns { inventoryId, batch }. */
+  async addCatch(inventory, { species, category, weightKg, landingPrice, price, receivedDate }) {
+    const details = { weightKg, landingPrice, receivedDate };
+    const existing = findInventoryMatches(inventory, species)[0];
+    if (!existing) {
+      const batches = addBatch([], details);
+      const ref = await addDoc(collection(db, 'inventory'), {
+        species,
+        category,
         price,
-        status: stockStatusForWeight(addQty),
+        ...inventoryFieldsForBatches(batches),
+        createdAt: serverTimestamp(),
+      });
+      return { inventoryId: ref.id, batch: batches[0] };
+    }
+    let batch;
+    await this.changeBatches([{
+      inventoryId: existing.id,
+      fields: { species, category, price },
+      apply: (batches) => {
+        const next = addBatch(batches, details);
+        batch = next[next.length - 1];
+        return next;
+      },
+    }]);
+    return { inventoryId: existing.id, batch };
+  }
+
+  /** Deduct kg from the batch the admin picked. */
+  async deductStockFromBatch(inventoryId, batchId, quantityKg) {
+    const qty = parseFloat(quantityKg) || 0;
+    if (!inventoryId || !batchId || qty <= 0) {
+      throw new Error('Select a stock batch and a valid weight to remove.');
+    }
+    await this.changeBatches([{
+      inventoryId,
+      apply: (batches) => deductFromBatch(batches, batchId, qty),
+    }]);
+  }
+
+  /** Return a deleted sale's kg to the batch it was sold from. */
+  async restoreSaleStock(inventory, { species, quantityKg, pricePerKg, inventoryId, batchId }) {
+    const qty = parseFloat(quantityKg) || 0;
+    if (qty <= 0) return;
+    const row = findSaleRow(inventory, { species, inventoryId });
+    if (!row) {
+      await addDoc(collection(db, 'inventory'), {
+        species: formatSpeciesLabel(species),
+        price: pricePerKg ?? 0,
+        ...inventoryFieldsForBatches(returnToBatch([], null, qty)),
         createdAt: serverTimestamp(),
       });
       return;
     }
-
-    const item = [...matches].sort(
-      (a, b) => parseFloat(b.weight || 0) - parseFloat(a.weight || 0),
-    )[0];
-    const current = parseFloat(item.weight || 0);
-    const nextWeight = Number((current + addQty).toFixed(1));
-    const patch = {
-      species: label,
-      weight: nextWeight,
-      status: stockStatusForWeight(nextWeight),
-      updatedAt: serverTimestamp(),
-    };
-    if (pricePerKg != null && !Number.isNaN(pricePerKg)) {
-      patch.price = pricePerKg;
-    }
-    await updateDoc(doc(db, 'inventory', item.id), patch);
+    await this.changeBatches([{
+      inventoryId: row.id,
+      apply: (batches) => returnToBatch(batches, row.id === inventoryId ? batchId : null, qty),
+    }]);
   }
 
   /**
@@ -153,6 +167,8 @@ export class InventoryService {
       reference: entry.reference || null,
       orderId: entry.orderId || null,
       inventoryId: entry.inventoryId || null,
+      batchId: entry.batchId || null,
+      batchNo: entry.batchNo ?? null,
       createdAt: serverTimestamp(),
     });
   }
@@ -160,31 +176,7 @@ export class InventoryService {
   async recordEditHistory(itemId, before, after) {
     const species = formatSpeciesLabel(after.species);
     const price = parseFloat(after.price) || 0;
-    const landing = parseFloat(after.landingPrice);
-    const landingOrNull = Number.isNaN(landing) ? null : landing;
-    // Weight adjustments use landing/farm-gate when known (cost impact); else daily price.
-    const costPrice = landingOrNull != null ? landingOrNull : price;
-    const prevWeight = parseFloat(before.weight) || 0;
-    const newWeight = parseFloat(after.weight) || 0;
-    const delta = Number((newWeight - prevWeight).toFixed(2));
     const ref = `INV-${String(itemId).slice(0, 8)}`;
-
-    if (Math.abs(delta) > 0.0001) {
-      await this.recordHistory({
-        type: 'adjustment',
-        direction: delta > 0 ? 'in' : 'out',
-        species,
-        quantityKg: Math.abs(delta),
-        pricePerKg: costPrice,
-        totalAmountRm: Number((Math.abs(delta) * costPrice).toFixed(2)),
-        inventoryId: itemId,
-        reference: ref,
-        note:
-          delta > 0
-            ? `Admin edit: added ${Math.abs(delta).toFixed(1)} kg (${prevWeight.toFixed(1)} → ${newWeight.toFixed(1)} kg)`
-            : `Admin edit: removed ${Math.abs(delta).toFixed(1)} kg (${prevWeight.toFixed(1)} → ${newWeight.toFixed(1)} kg)`,
-      });
-    }
 
     if ((before.status || '') !== (after.status || '')) {
       await this.recordHistory({
@@ -224,33 +216,40 @@ export class InventoryService {
         note: `Admin edit: daily market price RM ${prevPrice.toFixed(2)}/kg → RM ${price.toFixed(2)}/kg`,
       });
     }
+  }
 
-    const prevLanding = parseFloat(before.landingPrice);
-    if (
-      landingOrNull != null
-      && !Number.isNaN(prevLanding)
-      && prevLanding !== landingOrNull
-    ) {
+  /** Ledger lines for one batch changed in the Edit form. */
+  async recordBatchEditHistory(itemId, speciesName, before, after) {
+    const base = {
+      species: speciesName,
+      inventoryId: itemId,
+      batchId: after.id,
+      batchNo: after.no,
+      reference: `INV-${String(itemId).slice(0, 8)}`,
+    };
+    const name = batchName(after);
+    const delta = Number((after.weightKg - before.weightKg).toFixed(2));
+    if (Math.abs(delta) > 0.0001) {
+      const cost = after.landingPrice ?? 0;
       await this.recordHistory({
-        type: 'price_change',
-        direction: 'in',
-        species,
-        quantityKg: 0,
-        pricePerKg: landingOrNull,
-        inventoryId: itemId,
-        reference: ref,
-        note: `Admin edit: landing/farm-gate RM ${prevLanding.toFixed(2)}/kg → RM ${landingOrNull.toFixed(2)}/kg`,
+        ...base,
+        type: 'adjustment',
+        direction: delta > 0 ? 'in' : 'out',
+        quantityKg: Math.abs(delta),
+        pricePerKg: cost,
+        totalAmountRm: Number((Math.abs(delta) * cost).toFixed(2)),
+        note: `Admin edit: ${name} ${delta > 0 ? 'added' : 'removed'} ${Math.abs(delta).toFixed(1)} kg (${before.weightKg.toFixed(1)} → ${after.weightKg.toFixed(1)} kg)`,
       });
-    } else if (landingOrNull != null && Number.isNaN(prevLanding)) {
+    }
+    if (before.landingPrice !== after.landingPrice) {
+      const from = before.landingPrice != null ? `RM ${before.landingPrice.toFixed(2)}/kg` : 'not set';
       await this.recordHistory({
+        ...base,
         type: 'price_change',
         direction: 'in',
-        species,
         quantityKg: 0,
-        pricePerKg: landingOrNull,
-        inventoryId: itemId,
-        reference: ref,
-        note: `Admin edit: landing/farm-gate set to RM ${landingOrNull.toFixed(2)}/kg`,
+        pricePerKg: after.landingPrice,
+        note: `Admin edit: ${name} landing/farm-gate ${from} → RM ${after.landingPrice.toFixed(2)}/kg`,
       });
     }
   }
@@ -269,38 +268,50 @@ export class InventoryService {
     await Promise.all(updates);
   }
 
-  async adjustStockForSaleCorrection(inventory, oldSpecies, oldQty, newSpecies, newQty) {
-    const sameSpecies =
-      normalizeSpeciesName(oldSpecies) === normalizeSpeciesName(newSpecies);
+  /**
+   * Correct a saved sale: return the old kg, then take the new kg.
+   * from/to: { species, quantityKg, inventoryId, batchId }. Without a batch, stock
+   * goes back to the latest batch and is taken from the oldest.
+   */
+  async adjustStockForSaleCorrection(inventory, from, to) {
+    const fromRow = findSaleRow(inventory, from);
+    const toRow = findSaleRow(inventory, to);
+    if (!toRow) throw new Error(`No stock record for ${to.species}.`);
 
-    if (sameSpecies) {
-      const delta = Number((newQty - oldQty).toFixed(2));
-      if (Math.abs(delta) < 0.0001) return;
-      if (delta > 0) {
-        await this.deductStock(inventory, newSpecies, delta);
-      } else {
-        await this.restoreStock(inventory, newSpecies, Math.abs(delta), null);
-      }
-      return;
+    const changes = [];
+    const unbatched = !from.batchId && !to.batchId && fromRow?.id === toRow.id;
+    const returnKg = unbatched ? Math.max(0, from.quantityKg - to.quantityKg) : from.quantityKg;
+    const takeKg = unbatched ? Math.max(0, to.quantityKg - from.quantityKg) : to.quantityKg;
+    if (fromRow && returnKg > 0) {
+      changes.push({
+        inventoryId: fromRow.id,
+        apply: (batches) => returnToBatch(
+          batches,
+          fromRow.id === from.inventoryId ? from.batchId : null,
+          returnKg,
+        ),
+      });
     }
-
-    if (oldQty > 0.0001) {
-      await this.restoreStock(inventory, oldSpecies, oldQty, null);
+    if (takeKg > 0) {
+      changes.push({
+        inventoryId: toRow.id,
+        apply: (batches) => (to.batchId
+          ? deductFromBatch(batches, to.batchId, takeKg)
+          : deductOldestFirst(batches, takeKg)),
+      });
     }
-    if (newQty > 0.0001) {
-      await this.deductStock(inventory, newSpecies, newQty);
-    }
+    if (changes.length > 0) await this.changeBatches(changes);
   }
 }
 
 export const inventoryService = new InventoryService();
 
-export const deductInventoryStock = (...args) => inventoryService.deductStock(...args);
 export const deductInventoryStockFromBatch = (...args) =>
   inventoryService.deductStockFromBatch(...args);
-export const restoreInventoryStock = (...args) => inventoryService.restoreStock(...args);
+export const restoreSaleStock = (...args) => inventoryService.restoreSaleStock(...args);
 export const recordInventoryHistory = (...args) => inventoryService.recordHistory(...args);
 export const recordInventoryEditHistory = (...args) => inventoryService.recordEditHistory(...args);
+export const recordBatchEditHistory = (...args) => inventoryService.recordBatchEditHistory(...args);
 export const patchSaleInventoryHistory = (...args) => inventoryService.patchSaleHistory(...args);
 export const adjustStockForSaleCorrection = (...args) =>
   inventoryService.adjustStockForSaleCorrection(...args);
